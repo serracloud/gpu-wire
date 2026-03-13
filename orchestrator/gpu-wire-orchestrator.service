@@ -1,0 +1,17 @@
+[Unit]
+Description=GPU Wire Orchestrator
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ansible_service
+WorkingDirectory=/opt/gpu-wire/orchestrator
+ExecStart=/opt/gpu-wire/orchestrator/venv/bin/uvicorn orchestrator.main:create_app --factory --host 0.0.0.0 --port 11434
+Restart=on-failure
+RestartSec=3
+# Auth token and model MUST be set via drop-in override (see deploy_orchestrator.yml)
+# Do NOT set empty defaults here — Settings validator rejects empty auth_token
+
+[Install]
+WantedBy=multi-user.target

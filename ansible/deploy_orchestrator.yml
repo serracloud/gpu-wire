@@ -1,0 +1,188 @@
+---
+# Deploy GPU Wire Orchestrator to AI-01
+# Downloads prebuilt llama.cpp binaries (CPU+RPC), installs orchestrator, starts service.
+#
+# Prerequisites: AI-01 bootstrapped with SSH (ansible_service user)
+#
+# Run:
+#   scp -i ~/.ssh/id_ed25519_ansible ansible/deploy_orchestrator.yml ansible_service@192.168.20.11:/tmp/
+#   ssh_ansible.ps1 "cd /etc/ansible && ansible-playbook /tmp/deploy_orchestrator.yml --vault-password-file .vault_pass.txt -e '@inventory/group_vars/vault.yml'"
+
+- name: Deploy GPU Wire Orchestrator
+  hosts: ai-01
+  become: yes
+  vars:
+    gpu_wire_dir: /opt/gpu-wire
+    llama_cpp_version: "b8322"
+    gpu_wire_auth_token: "{{ vault_gpu_wire_auth_token | default('CHANGE_ME') }}"
+    gpu_wire_model: ""  # Set after downloading a model
+    desktop_subnet: "192.168.0.0/24"  # Desktop LAN — adjust if desktop is on a different VLAN
+
+  tasks:
+    # --- System Dependencies ---
+    - name: Install build dependencies
+      ansible.builtin.apt:
+        name:
+          - build-essential
+          - cmake
+          - git
+          - python3
+          - python3-pip
+          - python3-venv
+        state: present
+        update_cache: yes
+
+    # --- Directory Structure ---
+    - name: Create GPU Wire directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: ansible_service
+        group: ansible_service
+        mode: "0755"
+      loop:
+        - "{{ gpu_wire_dir }}"
+        - "{{ gpu_wire_dir }}/models"
+        - "{{ gpu_wire_dir }}/orchestrator"
+        - "{{ gpu_wire_dir }}/llama-cpp"
+
+    # --- Download prebuilt llama.cpp (CPU + RPC) ---
+    # Using prebuilt release avoids OOM during compilation on small VMs
+    - name: Download llama.cpp release tarball
+      ansible.builtin.get_url:
+        url: "https://github.com/ggml-org/llama.cpp/releases/download/{{ llama_cpp_version }}/llama-{{ llama_cpp_version }}-bin-ubuntu-x64.tar.gz"
+        dest: "/tmp/llama-{{ llama_cpp_version }}.tar.gz"
+        mode: "0644"
+
+    - name: Extract llama.cpp binaries
+      ansible.builtin.unarchive:
+        src: "/tmp/llama-{{ llama_cpp_version }}.tar.gz"
+        dest: "{{ gpu_wire_dir }}/llama-cpp"
+        remote_src: yes
+        creates: "{{ gpu_wire_dir }}/llama-cpp/llama-server"
+
+    - name: Find llama-server binary
+      ansible.builtin.shell: "find {{ gpu_wire_dir }}/llama-cpp -name 'llama-server' -type f | head -1"
+      register: llama_server_path
+      changed_when: false
+
+    - name: Verify llama-server binary found
+      ansible.builtin.assert:
+        that: llama_server_path.stdout | length > 0
+        fail_msg: "llama-server binary not found in release tarball"
+
+    - name: Make llama-server executable
+      ansible.builtin.file:
+        path: "{{ llama_server_path.stdout }}"
+        mode: "0755"
+
+    # --- Deploy Orchestrator Code ---
+    - name: Create orchestrator package directory
+      ansible.builtin.file:
+        path: "{{ gpu_wire_dir }}/orchestrator/orchestrator"
+        state: directory
+        owner: ansible_service
+        group: ansible_service
+        mode: "0755"
+
+    - name: Copy orchestrator files
+      ansible.builtin.copy:
+        src: "{{ item.src }}"
+        dest: "{{ gpu_wire_dir }}/orchestrator/{{ item.dest }}"
+        owner: ansible_service
+        group: ansible_service
+        mode: "0644"
+      loop:
+        - { src: "orchestrator/main.py", dest: "orchestrator/main.py" }
+        - { src: "orchestrator/config.py", dest: "orchestrator/config.py" }
+        - { src: "orchestrator/worker_registry.py", dest: "orchestrator/worker_registry.py" }
+        - { src: "orchestrator/llama_manager.py", dest: "orchestrator/llama_manager.py" }
+        - { src: "orchestrator/__init__.py", dest: "orchestrator/__init__.py" }
+        - { src: "orchestrator/requirements.txt", dest: "requirements.txt" }
+
+    - name: Create Python virtualenv and install dependencies
+      ansible.builtin.pip:
+        requirements: "{{ gpu_wire_dir }}/orchestrator/requirements.txt"
+        virtualenv: "{{ gpu_wire_dir }}/orchestrator/venv"
+        virtualenv_command: python3 -m venv
+
+    # --- Systemd Service ---
+    - name: Install systemd service
+      ansible.builtin.copy:
+        src: orchestrator/gpu-wire-orchestrator.service
+        dest: /etc/systemd/system/gpu-wire-orchestrator.service
+        mode: "0644"
+      notify: Restart GPU Wire Orchestrator
+
+    - name: Create systemd drop-in directory
+      ansible.builtin.file:
+        path: /etc/systemd/system/gpu-wire-orchestrator.service.d
+        state: directory
+        mode: "0755"
+
+    - name: Override service environment with auth token
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/gpu-wire-orchestrator.service.d/override.conf
+        content: |
+          [Service]
+          Environment="GPU_WIRE_AUTH_TOKEN={{ gpu_wire_auth_token }}"
+          Environment="GPU_WIRE_DEFAULT_MODEL={{ gpu_wire_model }}"
+          Environment="GPU_WIRE_MODEL_DIRECTORY={{ gpu_wire_dir }}/models"
+          Environment="GPU_WIRE_LLAMA_SERVER_BINARY={{ llama_server_path.stdout }}"
+        mode: "0600"
+      notify: Restart GPU Wire Orchestrator
+
+    - name: Enable and start GPU Wire Orchestrator service
+      ansible.builtin.systemd:
+        name: gpu-wire-orchestrator
+        enabled: yes
+        state: started
+        daemon_reload: yes
+
+    # --- UFW Rules ---
+    - name: Allow orchestrator proxy port from VLAN 10
+      community.general.ufw:
+        rule: allow
+        port: "11434"
+        proto: tcp
+        from_ip: 192.168.10.0/24
+        comment: "GPU Wire - OpenAI proxy (VLAN 10)"
+
+    - name: Allow worker registration from VLAN 10
+      community.general.ufw:
+        rule: allow
+        port: "50051"
+        proto: tcp
+        from_ip: 192.168.10.0/24
+        comment: "GPU Wire - Worker registration (VLAN 10)"
+
+    - name: Allow worker registration from VLAN 20
+      community.general.ufw:
+        rule: allow
+        port: "50051"
+        proto: tcp
+        from_ip: 192.168.20.0/24
+        comment: "GPU Wire - Worker registration (VLAN 20)"
+
+    - name: Allow worker registration from desktop LAN
+      community.general.ufw:
+        rule: allow
+        port: "50051"
+        proto: tcp
+        from_ip: "{{ desktop_subnet }}"
+        comment: "GPU Wire - Worker registration (Desktop LAN)"
+
+    - name: Allow orchestrator proxy from desktop LAN (for Open WebUI Docker)
+      community.general.ufw:
+        rule: allow
+        port: "11434"
+        proto: tcp
+        from_ip: "{{ desktop_subnet }}"
+        comment: "GPU Wire - Proxy (Desktop LAN)"
+
+  handlers:
+    - name: Restart GPU Wire Orchestrator
+      ansible.builtin.systemd:
+        name: gpu-wire-orchestrator
+        state: restarted
+        daemon_reload: yes
