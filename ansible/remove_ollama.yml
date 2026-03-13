@@ -1,0 +1,146 @@
+---
+# Reconfigure Open WebUI to use GPU Wire orchestrator and remove Ollama.
+#
+# Run:
+#   scp -i ~/.ssh/id_ed25519_ansible ansible/remove_ollama.yml ansible_service@192.168.20.11:/tmp/
+#   ssh_ansible.ps1 "cd /etc/ansible && ansible-playbook /tmp/remove_ollama.yml --vault-password-file .vault_pass.txt -e '@inventory/group_vars/vault.yml'"
+
+- name: Switch Open WebUI to GPU Wire + Remove Ollama
+  hosts: ai-01
+  become: yes
+  vars:
+    open_webui_dir: /opt/open-webui
+
+  tasks:
+    # --- Reconfigure Open WebUI ---
+    # Pre-flight: verify GPU Wire orchestrator is reachable before switching
+    - name: Verify GPU Wire orchestrator is running
+      ansible.builtin.uri:
+        url: http://localhost:11434/gpu-wire/status
+        return_content: yes
+      register: orchestrator_check
+      failed_when: orchestrator_check.status != 200
+
+    - name: Display orchestrator status
+      ansible.builtin.debug:
+        msg: "Orchestrator status: {{ orchestrator_check.json }}"
+
+    # Step 1: Deploy with RESET_CONFIG_ON_START to force backend switch
+    - name: Write migration docker-compose.yml (one-time config reset)
+      ansible.builtin.copy:
+        dest: "{{ open_webui_dir }}/docker-compose.yml"
+        content: |
+          services:
+            open-webui:
+              image: ghcr.io/open-webui/open-webui:main
+              container_name: open-webui
+              restart: unless-stopped
+              ports:
+                - '8080:8080'
+              environment:
+                OLLAMA_BASE_URL: ''
+                OPENAI_API_BASE_URL: 'http://host.docker.internal:11434/v1'
+                OPENAI_API_KEY: 'gpu-wire-local'
+                RESET_CONFIG_ON_START: 'true'
+              extra_hosts:
+                - 'host.docker.internal:host-gateway'
+              volumes:
+                - open-webui-data:/app/backend/data
+              logging:
+                driver: json-file
+                options:
+                  max-size: '10m'
+                  max-file: '3'
+          volumes:
+            open-webui-data:
+        mode: "0644"
+
+    - name: Restart Open WebUI to apply config reset
+      ansible.builtin.shell: |
+        cd {{ open_webui_dir }} && docker compose up -d --force-recreate
+
+    - name: Wait for Open WebUI to respond
+      ansible.builtin.uri:
+        url: http://localhost:8080
+        status_code: 200
+      register: webui_health
+      retries: 6
+      delay: 10
+      until: webui_health.status == 200
+
+    # Step 2: Remove RESET_CONFIG_ON_START so user settings persist on future restarts
+    - name: Write final docker-compose.yml (without config reset)
+      ansible.builtin.copy:
+        dest: "{{ open_webui_dir }}/docker-compose.yml"
+        content: |
+          services:
+            open-webui:
+              image: ghcr.io/open-webui/open-webui:main
+              container_name: open-webui
+              restart: unless-stopped
+              ports:
+                - '8080:8080'
+              environment:
+                OLLAMA_BASE_URL: ''
+                OPENAI_API_BASE_URL: 'http://host.docker.internal:11434/v1'
+                OPENAI_API_KEY: 'gpu-wire-local'
+              extra_hosts:
+                - 'host.docker.internal:host-gateway'
+              volumes:
+                - open-webui-data:/app/backend/data
+              logging:
+                driver: json-file
+                options:
+                  max-size: '10m'
+                  max-file: '3'
+          volumes:
+            open-webui-data:
+        mode: "0644"
+
+    - name: Restart Open WebUI with final config
+      ansible.builtin.shell: |
+        cd {{ open_webui_dir }} && docker compose up -d --force-recreate
+
+    # --- Remove Ollama ---
+    - name: Stop Ollama service
+      ansible.builtin.systemd:
+        name: ollama
+        state: stopped
+        enabled: no
+      ignore_errors: yes
+
+    - name: Remove Ollama binary
+      ansible.builtin.file:
+        path: /usr/local/bin/ollama
+        state: absent
+
+    - name: Remove Ollama systemd files
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/ollama.service
+        - /etc/systemd/system/ollama.service.d
+
+    - name: Remove Ollama model cache
+      ansible.builtin.file:
+        path: /usr/share/ollama/.ollama
+        state: absent
+
+    - name: Remove Ollama user
+      ansible.builtin.user:
+        name: ollama
+        state: absent
+        remove: yes
+      ignore_errors: yes
+
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: yes
+
+    - name: Display status
+      ansible.builtin.debug:
+        msg: |
+          Open WebUI reconfigured to use GPU Wire orchestrator.
+          Ollama removed.
+          Verify: http://chat.rowdybear.xyz:8080
