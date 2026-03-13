@@ -3,7 +3,7 @@
 #
 # Usage (Admin PowerShell):
 #   .\gpu-wire-install.ps1 `
-#     -OrchestratorUrl "http://192.168.10.22:50051" `
+#     -OrchestratorUrl "http://10.10.10.10:11434" `
 #     -AuthToken "<token>" `
 #     -HostIP "<this-machine-ip>"
 
@@ -30,34 +30,50 @@ try {
     exit 1
 }
 
+# Kill any running rpc-server or worker processes so DLLs aren't locked
+Get-Process -Name "rpc-server" -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process -Name "python","pythonw" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep 3
+
 # Create install directory
 if (-not (Test-Path $InstallDir)) { New-Item -ItemType Directory -Path $InstallDir | Out-Null }
 
-# Download llama.cpp CUDA release
-$binArchive = "llama-$LlamaCppVersion-bin-win-cuda-$CudaVersion-x64.zip"
-$cudartArchive = "cudart-llama-bin-win-cuda-$CudaVersion-x64.zip"
-$baseUrl = "https://github.com/ggml-org/llama.cpp/releases/download/$LlamaCppVersion"
-
-foreach ($archive in @($binArchive, $cudartArchive)) {
-    $dest = "$InstallDir\$archive"
-    if (-not (Test-Path $dest)) {
-        Write-Host "Downloading $archive..."
-        Invoke-WebRequest -Uri "$baseUrl/$archive" -OutFile $dest
-    }
-    Expand-Archive -Path $dest -DestinationPath $InstallDir -Force
-}
-
-# Find rpc-server.exe wherever it extracted
-$rpcBin = Get-ChildItem -Path $InstallDir -Recurse -Filter "rpc-server.exe" | Select-Object -First 1
-if (-not $rpcBin) {
-    Write-Host "ERROR: rpc-server.exe not found after extraction. Check zip structure." -ForegroundColor Red
-    exit 1
-}
-# Normalize to a known path
 $binDir = "$InstallDir\bin"
-if (-not (Test-Path $binDir)) { New-Item -ItemType Directory -Path $binDir | Out-Null }
-Copy-Item $rpcBin.FullName "$binDir\rpc-server.exe" -Force
-Write-Host "rpc-server.exe installed to $binDir\rpc-server.exe"
+$versionFile = "$InstallDir\.installed-version"
+$installedVersion = if (Test-Path $versionFile) { Get-Content $versionFile -Raw | ForEach-Object { $_.Trim() } } else { "" }
+
+if ($installedVersion -eq $LlamaCppVersion -and (Test-Path "$binDir\rpc-server.exe")) {
+    Write-Host "llama.cpp $LlamaCppVersion already installed, skipping download/extract."
+} else {
+    # Download llama.cpp CUDA release
+    $binArchive = "llama-$LlamaCppVersion-bin-win-cuda-$CudaVersion-x64.zip"
+    $cudartArchive = "cudart-llama-bin-win-cuda-$CudaVersion-x64.zip"
+    $baseUrl = "https://github.com/ggml-org/llama.cpp/releases/download/$LlamaCppVersion"
+
+    foreach ($archive in @($binArchive, $cudartArchive)) {
+        $dest = "$InstallDir\$archive"
+        if (-not (Test-Path $dest)) {
+            Write-Host "Downloading $archive..."
+            Invoke-WebRequest -Uri "$baseUrl/$archive" -OutFile $dest
+        }
+        Expand-Archive -Path $dest -DestinationPath $InstallDir -Force
+    }
+
+    # Find rpc-server.exe wherever it extracted and normalize to a known path
+    $rpcBin = Get-ChildItem -Path $InstallDir -Recurse -Filter "rpc-server.exe" |
+        Where-Object { $_.FullName -notlike "*\bin\*" } | Select-Object -First 1
+    if (-not $rpcBin) {
+        Write-Host "ERROR: rpc-server.exe not found after extraction. Check zip structure." -ForegroundColor Red
+        exit 1
+    }
+    if (-not (Test-Path $binDir)) { New-Item -ItemType Directory -Path $binDir | Out-Null }
+    Copy-Item $rpcBin.FullName "$binDir\rpc-server.exe" -Force
+    # Copy DLLs from the same source directory so Windows can find them at runtime
+    Get-ChildItem -Path $rpcBin.DirectoryName -Filter "*.dll" |
+        ForEach-Object { Copy-Item $_.FullName "$binDir\" -Force }
+    $LlamaCppVersion | Set-Content $versionFile
+    Write-Host "rpc-server.exe + DLLs installed to $binDir\"
+}
 
 # Open Windows Firewall for RPC port (AI-01 connects inbound to this worker)
 $fwRuleName = "GPU Wire RPC (port $RpcPort)"
@@ -65,7 +81,7 @@ $existingRule = Get-NetFirewallRule -DisplayName $fwRuleName -ErrorAction Silent
 if (-not $existingRule) {
     New-NetFirewallRule -DisplayName $fwRuleName `
         -Direction Inbound -Protocol TCP -LocalPort $RpcPort `
-        -RemoteAddress 192.168.10.22 -Action Allow
+        -RemoteAddress 10.10.10.10 -Action Allow
     Write-Host "Firewall rule added: allow 192.168.10.22 -> port $RpcPort"
 } else {
     Write-Host "Firewall rule already exists: $fwRuleName"
@@ -80,6 +96,15 @@ try {
     exit 1
 }
 
+# Locate pythonw.exe (no-console launcher, same dir as python.exe)
+$pythonExe = (Get-Command python).Source
+$pythonwExe = Join-Path (Split-Path $pythonExe) "pythonw.exe"
+if (-not (Test-Path $pythonwExe)) {
+    Write-Host "WARNING: pythonw.exe not found alongside python.exe, falling back to python.exe" -ForegroundColor Yellow
+    $pythonwExe = $pythonExe
+}
+Write-Host "Using: $pythonwExe"
+
 # Install Python dependencies
 & python -m pip install -q requests
 
@@ -89,40 +114,43 @@ if (Test-Path $workerSrc) {
     Copy-Item $workerSrc "$InstallDir\gpu_wire_worker.py"
 }
 
-# Create startup script
-$startScript = @"
-@echo off
-cd /d $InstallDir
-python gpu_wire_worker.py ^
-    --orchestrator-url $OrchestratorUrl ^
-    --auth-token $AuthToken ^
-    --host $HostIP ^
-    --rpc-port $RpcPort ^
-    --rpc-server-binary "$InstallDir\bin\rpc-server.exe"
-"@
-[IO.File]::WriteAllText("$InstallDir\start-worker.bat", $startScript)
+$workerArgs = "--orchestrator-url `"$OrchestratorUrl`" --auth-token `"$AuthToken`" --host `"$HostIP`" --rpc-port $RpcPort --rpc-server-binary `"$InstallDir\bin\rpc-server.exe`""
 
-# Register as Windows service via NSSM (if available) or create scheduled task
+# Remove existing service/task if reinstalling
+$existingSvc = Get-Service "GPUWireWorker" -ErrorAction SilentlyContinue
+if ($existingSvc) {
+    Stop-Service "GPUWireWorker" -Force -ErrorAction SilentlyContinue
+    & sc.exe delete "GPUWireWorker" | Out-Null
+    Start-Sleep 2
+}
+Unregister-ScheduledTask -TaskName "GPUWireWorker" -Confirm:$false -ErrorAction SilentlyContinue
+
+# Register as Windows service via NSSM (if available) — cleanest option
 $nssmPath = Get-Command nssm -ErrorAction SilentlyContinue
 if ($nssmPath) {
-    & nssm install "GPUWireWorker" python "$InstallDir\gpu_wire_worker.py" `
-        "--orchestrator-url" $OrchestratorUrl `
-        "--auth-token" $AuthToken `
-        "--host" $HostIP `
-        "--rpc-port" $RpcPort `
-        "--rpc-server-binary" "$InstallDir\bin\rpc-server.exe"
+    & nssm install "GPUWireWorker" $pythonwExe "$InstallDir\gpu_wire_worker.py $workerArgs"
     & nssm set "GPUWireWorker" AppDirectory $InstallDir
+    & nssm set "GPUWireWorker" DisplayName "GPU Wire Worker"
+    & nssm set "GPUWireWorker" Start SERVICE_AUTO_START
     & nssm start "GPUWireWorker"
-    Write-Host "Installed as Windows service (GPUWireWorker) via NSSM"
+    Write-Host "Installed as Windows service (GPUWireWorker) via NSSM — runs silently in background"
 } else {
-    # Fallback: scheduled task that runs at logon
-    $action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$InstallDir\start-worker.bat`"" -WorkingDirectory $InstallDir
-    $trigger = New-ScheduledTaskTrigger -AtLogon
-    Register-ScheduledTask -TaskName "GPUWireWorker" -Action $action -Trigger $trigger -RunLevel Highest -Force
-    Write-Host "Registered as scheduled task (GPUWireWorker)"
-    # Start immediately
-    Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"$InstallDir\start-worker.bat`"" -WorkingDirectory $InstallDir
-    Write-Host "Worker started"
+    # Fallback: scheduled task using pythonw.exe (no console window)
+    $action = New-ScheduledTaskAction `
+        -Execute $pythonwExe `
+        -Argument "$InstallDir\gpu_wire_worker.py $workerArgs" `
+        -WorkingDirectory $InstallDir
+    $triggerBoot  = New-ScheduledTaskTrigger -AtStartup
+    $triggerLogon = New-ScheduledTaskTrigger -AtLogon
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+    Register-ScheduledTask -TaskName "GPUWireWorker" -Action $action `
+        -Trigger @($triggerBoot, $triggerLogon) `
+        -RunLevel Highest -Settings $settings -Force | Out-Null
+    Write-Host "Registered as scheduled task (GPUWireWorker) — starts at boot/logon, no console window"
+    # Start immediately without a visible window
+    Start-Process -FilePath $pythonwExe -ArgumentList "$InstallDir\gpu_wire_worker.py $workerArgs" `
+        -WorkingDirectory $InstallDir -WindowStyle Hidden
+    Write-Host "Worker started in background"
 }
 
 Write-Host ""

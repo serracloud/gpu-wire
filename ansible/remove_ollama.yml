@@ -2,7 +2,7 @@
 # Reconfigure Open WebUI to use GPU Wire orchestrator and remove Ollama.
 #
 # Run:
-#   scp -i ~/.ssh/id_ed25519_ansible ansible/remove_ollama.yml ansible_service@192.168.20.11:/tmp/
+#   scp -i ~/.ssh/id_ed25519_ansible ansible/remove_ollama.yml ansible_service@<ansible-server>:/tmp/
 #   ssh_ansible.ps1 "cd /etc/ansible && ansible-playbook /tmp/remove_ollama.yml --vault-password-file .vault_pass.txt -e '@inventory/group_vars/vault.yml'"
 
 - name: Switch Open WebUI to GPU Wire + Remove Ollama
@@ -143,4 +143,4 @@
         msg: |
           Open WebUI reconfigured to use GPU Wire orchestrator.
           Ollama removed.
-          Verify: http://chat.rowdybear.xyz:8080
+          Verify: http://<open-webui-host>:8080

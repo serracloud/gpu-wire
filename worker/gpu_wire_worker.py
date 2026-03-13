@@ -134,9 +134,10 @@ def heartbeat_loop(
     orchestrator_url: str,
     auth_token: str,
     worker_id: str,
+    payload: dict,
     interval: int = 10,
 ) -> None:
-    """Send heartbeats until interrupted."""
+    """Send heartbeats until interrupted. Re-registers if orchestrator loses track of us."""
     while True:
         try:
             resp = requests.post(
@@ -146,7 +147,8 @@ def heartbeat_loop(
                 timeout=10,
             )
             if resp.status_code == 404:
-                logger.warning("Orchestrator lost our registration, re-registering not implemented yet")
+                logger.warning("Orchestrator lost our registration, re-registering...")
+                register(orchestrator_url, auth_token, payload)
         except requests.ConnectionError:
             logger.warning("Heartbeat failed — orchestrator unreachable")
         except Exception as e:
@@ -207,7 +209,7 @@ def main():
         signal.signal(signal.SIGHUP, shutdown)
 
     # Heartbeat loop (blocks until interrupted)
-    heartbeat_loop(args.orchestrator_url, args.auth_token, payload["worker_id"])
+    heartbeat_loop(args.orchestrator_url, args.auth_token, payload["worker_id"], payload)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@
 #
 # Usage:
 #   curl -sSL <url>/gpu-wire-install.sh | bash -s -- \
-#     --orchestrator-url http://192.168.10.22:50051 \
+#     --orchestrator-url http://10.10.10.10:11434 \
 #     --auth-token <token> \
 #     --host <this-machine-ip>
 
@@ -85,7 +85,7 @@ cp "$(dirname "$0")/gpu_wire_worker.py" "${INSTALL_DIR}/gpu_wire_worker.py" 2>/d
 
 # Open firewall for RPC port (AI-01 connects inbound to this worker)
 if command -v ufw &>/dev/null; then
-    sudo ufw allow from 192.168.10.22 to any port "$RPC_PORT" proto tcp comment "GPU Wire RPC from AI-01"
+    sudo ufw allow from 10.10.10.10 to any port "$RPC_PORT" proto tcp comment "GPU Wire RPC from orchestrator"
     echo "UFW rule added: allow 192.168.10.22 -> port $RPC_PORT"
 fi
 

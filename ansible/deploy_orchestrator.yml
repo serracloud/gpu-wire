@@ -5,7 +5,7 @@
 # Prerequisites: AI-01 bootstrapped with SSH (ansible_service user)
 #
 # Run:
-#   scp -i ~/.ssh/id_ed25519_ansible ansible/deploy_orchestrator.yml ansible_service@192.168.20.11:/tmp/
+#   scp -i ~/.ssh/id_ed25519_ansible ansible/deploy_orchestrator.yml ansible_service@<ansible-server>:/tmp/
 #   ssh_ansible.ps1 "cd /etc/ansible && ansible-playbook /tmp/deploy_orchestrator.yml --vault-password-file .vault_pass.txt -e '@inventory/group_vars/vault.yml'"
 
 - name: Deploy GPU Wire Orchestrator
@@ -16,7 +16,7 @@
     llama_cpp_version: "b8322"
     gpu_wire_auth_token: "{{ vault_gpu_wire_auth_token | default('CHANGE_ME') }}"
     gpu_wire_model: ""  # Set after downloading a model
-    desktop_subnet: "192.168.0.0/24"  # Desktop LAN — adjust if desktop is on a different VLAN
+    desktop_subnet: "10.10.0.0/24"  # Desktop LAN — adjust to match your desktop's subnet
 
   tasks:
     # --- System Dependencies ---
@@ -145,24 +145,24 @@
         rule: allow
         port: "11434"
         proto: tcp
-        from_ip: 192.168.10.0/24
-        comment: "GPU Wire - OpenAI proxy (VLAN 10)"
+        from_ip: 10.10.10.0/24
+        comment: "GPU Wire - OpenAI proxy (app VLAN)"
 
     - name: Allow worker registration from VLAN 10
       community.general.ufw:
         rule: allow
         port: "50051"
         proto: tcp
-        from_ip: 192.168.10.0/24
-        comment: "GPU Wire - Worker registration (VLAN 10)"
+        from_ip: 10.10.10.0/24
+        comment: "GPU Wire - Worker registration (app VLAN)"
 
     - name: Allow worker registration from VLAN 20
       community.general.ufw:
         rule: allow
         port: "50051"
         proto: tcp
-        from_ip: 192.168.20.0/24
-        comment: "GPU Wire - Worker registration (VLAN 20)"
+        from_ip: 10.10.20.0/24
+        comment: "GPU Wire - Worker registration (mgmt VLAN)"
 
     - name: Allow worker registration from desktop LAN
       community.general.ufw:
